@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+
+# pyenv
+.python-version
+
+# Temp
+.temp/
+
+# PDF 暫存
+*.pdf
