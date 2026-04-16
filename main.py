@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import BooleanObject, NameObject, TextStringObject
 
 
 def load_config(config_path: str) -> dict:
@@ -116,6 +118,96 @@ def parse_pages(pages_spec: list[int | str] | None, total_pages: int) -> list[in
     return result
 
 
+def _extract_xfa_field_values(reader: PdfReader) -> dict[str, str]:
+    """
+    從 XFA datasets XML 中提取欄位值。
+
+    IRS 表單使用 XFA 格式，欄位資料存在 XML 中而非標準 AcroForm /V。
+    回傳 {欄位名: 值} 字典。
+    """
+    try:
+        root = reader.trailer["/Root"].get_object()
+        if "/AcroForm" not in root:
+            return {}
+        acroform = root["/AcroForm"].get_object()
+        if "/XFA" not in acroform:
+            return {}
+
+        xfa = acroform["/XFA"]
+        if hasattr(xfa, "get_object"):
+            xfa = xfa.get_object()
+
+        # XFA 結構為 [name, stream, name, stream, ...]
+        datasets_stream = None
+        if isinstance(xfa, list):
+            for i in range(0, len(xfa), 2):
+                if i < len(xfa) and str(xfa[i]) == "datasets":
+                    datasets_stream = xfa[i + 1]
+                    break
+
+        if datasets_stream is None:
+            return {}
+        if hasattr(datasets_stream, "get_object"):
+            datasets_stream = datasets_stream.get_object()
+
+        xml_data = datasets_stream.get_data().decode("utf-8", errors="replace")
+        root_el = ET.fromstring(xml_data)
+
+        values: dict[str, str] = {}
+        _collect_leaf_values(root_el, values)
+        return values
+    except Exception:
+        return {}
+
+
+def _collect_leaf_values(element: ET.Element, values: dict[str, str]) -> None:
+    """遞迴收集 XML 葉節點的文字值。"""
+    children = list(element)
+    if not children:
+        if element.text and element.text.strip():
+            # 去除命名空間前綴
+            tag = element.tag.split("}")[-1] if "}" in element.tag else element.tag
+            values[tag] = element.text.strip()
+    else:
+        for child in children:
+            _collect_leaf_values(child, values)
+
+
+def _sync_xfa_to_acroform(reader: PdfReader) -> int:
+    """
+    將 XFA 欄位值同步回 AcroForm Widget 註解的 /V 屬性。
+
+    回傳同步的欄位數量。
+    """
+    xfa_values = _extract_xfa_field_values(reader)
+    if not xfa_values:
+        return 0
+
+    synced = 0
+    for page in reader.pages:
+        annots = page.get("/Annots", [])
+        if not annots:
+            continue
+        for annot_ref in annots:
+            annot = annot_ref.get_object() if hasattr(annot_ref, "get_object") else annot_ref
+            if annot.get("/Subtype") != "/Widget":
+                continue
+
+            t = str(annot.get("/T", ""))
+            if not t:
+                continue
+
+            # Widget /T 格式如 "f1_14[0]"，XFA 欄位名為 "f1_14"
+            base_name = t.split("[")[0]
+
+            current_v = annot.get("/V")
+            if (not current_v or str(current_v) in ("", "/Off")) and base_name in xfa_values:
+                annot[NameObject("/V")] = TextStringObject(xfa_values[base_name])
+                synced += 1
+
+    return synced
+
+
 def merge_pdfs(config: dict, base_dir: Path, dry_run: bool = False) -> None:
     """依設定擷取頁面並合併輸出。"""
     writer = PdfWriter()
@@ -151,9 +243,15 @@ def merge_pdfs(config: dict, base_dir: Path, dry_run: bool = False) -> None:
             total_added += len(page_indices)
             continue
 
-        for idx in page_indices:
-            writer.add_page(reader.pages[idx])
-            total_added += 1
+        # 將 XFA 欄位值同步回 AcroForm（IRS 表單常僅存 XFA XML）
+        synced = _sync_xfa_to_acroform(reader)
+        if synced:
+            print(f"        (已從 XFA 同步 {synced} 個欄位值)")
+
+        # 使用 append() 保留表單欄位（AcroForm）結構，
+        # 而非 add_page() 只複製頁面內容
+        writer.append(reader, pages=page_indices)
+        total_added += len(page_indices)
 
     # 輸出
     output_path = resolve_path(config["output"], base_dir)
@@ -164,6 +262,10 @@ def merge_pdfs(config: dict, base_dir: Path, dry_run: bool = False) -> None:
 
     # 確保輸出目錄存在
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 設定 NeedAppearances 讓 PDF 閱讀器自動重建欄位外觀
+    if "/AcroForm" in writer._root_object:
+        writer._root_object["/AcroForm"][NameObject("/NeedAppearances")] = BooleanObject(True)
 
     try:
         with open(output_path, "wb") as f:
